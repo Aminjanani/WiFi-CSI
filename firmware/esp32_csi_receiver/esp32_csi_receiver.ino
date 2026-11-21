@@ -1,243 +1,176 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
+
+#include <esp_err.h>
+#include <esp_wifi.h>
+#include <ping/ping_sock.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <lwip/ip4_addr.h>
+
+#include <strings.h>
 #include <string.h>
 
-#include "esp_wifi.h"
-#include "esp_err.h"
-#include "ping/ping_sock.h"
-#include "lwip/ip4_addr.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
-
-// Wi-Fi provisioning: based on the WiFiManager connection code supplied by you
-static const char *SETUP_AP_SSID = "ESP32-CSI-Setup";
-static const char *SETUP_AP_PASSWORD = "SetupESP32!7391";
-
-static const uint32_t WIFI_RETRY_INTERVAL_MS = 5000;
-static const uint32_t PING_INTERVAL_MS = 100;  // 10 pings/second for the first test
-
-WiFiManager wifiManager;
-unsigned long lastWiFiAttempt = 0;
-
-// CSI capture and buffering
 static constexpr size_t MAX_CSI_BYTES = 384;
+static constexpr size_t COMMAND_CAPACITY = 208;
 static constexpr UBaseType_t CSI_QUEUE_LENGTH = 16;
+static constexpr uint32_t PING_INTERVAL_MS = 15;
+static constexpr uint32_t RETRY_INTERVAL_MS = 3000;
+
+static const char *SETUP_AP_SSID = "ESP32-CSI-Setup";
+static const char *SETUP_AP_PASSWORD = "SetupESP32!7391"; // Change this for your setup.
+
+static WiFiManager wifiManager;
 
 struct CsiFrame {
+  uint32_t generation;
   uint32_t sequence;
-  uint32_t rxTimestampUs;
-  int8_t rssi;
-  int8_t noiseFloor;
-  uint8_t channel;
-  uint8_t firstWordInvalid;
-  uint16_t length;
-  int8_t bytes[MAX_CSI_BYTES];
+  uint32_t timestampUs;
+  int rssi;
+  int noiseFloor;
+  int channel;
+  unsigned sigMode;
+  unsigned rate;
+  unsigned mcs;
+  unsigned cwb;
+  unsigned stbc;
+  unsigned sigLen;
+  unsigned length;
+  unsigned firstWordInvalid;
+  int8_t iq[MAX_CSI_BYTES];
 };
 
-QueueHandle_t csiQueue = nullptr;
-uint8_t routerBssid[6] = {0};
-uint32_t csiSequence = 0;
-volatile uint32_t droppedFrames = 0;
-volatile uint32_t oversizedFrames = 0;
-volatile bool csiCaptureEnabled = false;
+static QueueHandle_t frameQueue = nullptr;
+static portMUX_TYPE csiMux = portMUX_INITIALIZER_UNLOCKED;
 
-// Continuous ICMP ping session to the router's default gateway
-esp_ping_handle_t pingHandle = nullptr;
-bool csiSessionActive = false;
+static bool acceptingFrames = false;
+static bool configured = false;
+static bool ready = false;
+static bool paused = false;
+static bool csiInitialized = false;
 
-void printMacAddress(const uint8_t *mac) {
-  for (int i = 0; i < 6; ++i) {
-    if (i > 0) Serial.print(':');
-    if (mac[i] < 0x10) Serial.print('0');
-    Serial.print(mac[i], HEX);
-  }
-}
+static uint8_t sourceMac[6] = {};
+static uint32_t generation = 0;
+static uint32_t sequenceNumber = 0;
+static uint32_t droppedFrames = 0;
+static uint32_t invalidLengthFrames = 0;
 
-void configModeCallback(WiFiManager *manager) {
-  Serial.println();
-  Serial.println("Entered Wi-Fi configuration mode.");
-  Serial.print("Setup AP SSID: ");
+static esp_ping_handle_t pingHandle = nullptr;
+static uint32_t lastRetryMs = 0;
+
+static void configModeCallback(WiFiManager *manager) {
+  Serial.println("Wi-Fi configuration portal is active.");
+  Serial.print("Connect to setup AP: ");
   Serial.println(manager->getConfigPortalSSID());
-  Serial.print("Setup AP IP: ");
+  Serial.print("Portal IP: ");
   Serial.println(WiFi.softAPIP());
 }
 
-bool connectWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  wifiManager.setDebugOutput(true);
-
-  // If saved credentials cannot connect, allow the user to configure Wi-Fi.
-  wifiManager.setConnectTimeout(20);
-  wifiManager.setAPCallback(configModeCallback);
-
-  Serial.println("Starting Wi-Fi configuration...");
-
-  const bool connected = wifiManager.autoConnect(
-      SETUP_AP_SSID,
-      SETUP_AP_PASSWORD
-  );
-
-  if (!connected) {
-    Serial.println("Wi-Fi setup failed or configuration portal did not complete.");
-    return false;
-  }
-
-  Serial.println("Wi-Fi connected!");
-  Serial.print("ESP32 IP: ");
-  Serial.println(WiFi.localIP());
-  Serial.print("Router gateway: ");
-  Serial.println(WiFi.gatewayIP());
-
-  lastWiFiAttempt = millis();
-  return true;
-}
-
-// CSI RX callback
-// Keep this callback short: copy the received CSI into a FreeRTOS queue only.
-// The callback filters frames by the BSSID of the connected router.
-void csiReceiveCallback(void *context, wifi_csi_info_t *info) {
-  if (!csiCaptureEnabled || info == nullptr || info->buf == nullptr || csiQueue == nullptr) {
-    return;
-  }
-
-  const uint8_t *expectedBssid = static_cast<const uint8_t *>(context);
-  if (expectedBssid != nullptr && memcmp(info->mac, expectedBssid, 6) != 0) {
-    return;
-  }
-
-  if (info->len <= 0 || static_cast<size_t>(info->len) > MAX_CSI_BYTES) {
-    oversizedFrames++;
+// Runs in the Wi-Fi task. Serial output is done in loop(), outside the callback.
+static void csiReceiveCallback(void *, wifi_csi_info_t *info) {
+  if (info == nullptr || info->buf == nullptr) {
     return;
   }
 
   CsiFrame frame = {};
-  frame.sequence = ++csiSequence;
-  frame.rxTimestampUs = info->rx_ctrl.timestamp;
+
+  portENTER_CRITICAL(&csiMux);
+  bool keep = acceptingFrames &&
+              memcmp(info->mac, sourceMac, sizeof(sourceMac)) == 0;
+
+  if (keep &&
+      (info->len == 0 || info->len > MAX_CSI_BYTES || (info->len & 1))) {
+    ++invalidLengthFrames;
+    keep = false;
+  }
+
+  if (keep) {
+    frame.generation = generation;
+    frame.sequence = ++sequenceNumber;
+  }
+  portEXIT_CRITICAL(&csiMux);
+
+  if (!keep) {
+    return;
+  }
+
+  frame.timestampUs = info->rx_ctrl.timestamp;
   frame.rssi = info->rx_ctrl.rssi;
   frame.noiseFloor = info->rx_ctrl.noise_floor;
   frame.channel = info->rx_ctrl.channel;
-  frame.firstWordInvalid = info->first_word_invalid ? 1 : 0;
-  frame.length = static_cast<uint16_t>(info->len);
+  frame.sigMode = info->rx_ctrl.sig_mode;
+  frame.rate = info->rx_ctrl.rate;
+  frame.mcs = info->rx_ctrl.mcs;
+  frame.cwb = info->rx_ctrl.cwb;
+  frame.stbc = info->rx_ctrl.stbc;
+  frame.sigLen = info->rx_ctrl.sig_len;
+  frame.firstWordInvalid = info->first_word_invalid ? 1U : 0U;
+  frame.length = info->len;
+  memcpy(frame.iq, info->buf, frame.length);
 
-  memcpy(frame.bytes, info->buf, frame.length);
-
-  // STOP may have been received while this callback was copying the frame.
-  if (!csiCaptureEnabled) return;
-
-  if (xQueueSend(csiQueue, &frame, 0) != pdTRUE) {
-    droppedFrames++;
+  if (xQueueSend(frameQueue, &frame, 0) != pdTRUE) {
+    portENTER_CRITICAL(&csiMux);
+    ++droppedFrames;
+    portEXIT_CRITICAL(&csiMux);
   }
 }
 
-// Configure the ESP32 CSI receiver and identify the currently connected AP.
-// LLTF-only configuration follows Espressif's router-receiver example and is
-// a conservative starting point for router compatibility on classic ESP32.
-bool initializeCSI() {
-  wifi_ap_record_t apInfo = {};
-  esp_err_t err = esp_wifi_sta_get_ap_info(&apInfo);
+static void updateCaptureGate() {
+  portENTER_CRITICAL(&csiMux);
+  acceptingFrames = ready && !paused;
+  ++generation;
+  portEXIT_CRITICAL(&csiMux);
+
+  if (frameQueue != nullptr) {
+    xQueueReset(frameQueue);
+  }
+}
+
+static bool initializeCsi() {
+  esp_err_t err = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
   if (err != ESP_OK) {
-    Serial.printf("Could not read AP information: %s\n", esp_err_to_name(err));
+    Serial.printf("CSI ERROR set bandwidth: %s\n", esp_err_to_name(err));
     return false;
   }
 
-  memcpy(routerBssid, apInfo.bssid, sizeof(routerBssid));
-
-  // The pilot dataset uses the classic ESP32 20 MHz LLTF subcarrier layout.
-  err = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
-  if (err != ESP_OK) {
-    Serial.printf("Could not select 20 MHz bandwidth: %s\n", esp_err_to_name(err));
-    return false;
-  }
-
-  Serial.print("Connected AP BSSID: ");
-  printMacAddress(routerBssid);
-  Serial.println();
-  Serial.printf("Connected AP channel: %u\n", apInfo.primary);
-
-  // Disable modem sleep to make the initial CSI sampling more consistent.
   err = esp_wifi_set_ps(WIFI_PS_NONE);
   if (err != ESP_OK) {
-    Serial.printf("Warning: esp_wifi_set_ps failed: %s\n", esp_err_to_name(err));
+    Serial.printf("CSI WARNING set power save: %s\n", esp_err_to_name(err));
   }
 
-  wifi_csi_config_t csiConfig = {};
-  csiConfig.lltf_en = true;
-  csiConfig.htltf_en = false;
-  csiConfig.stbc_htltf2_en = false;
-  csiConfig.ltf_merge_en = true;
-  csiConfig.channel_filter_en = true;
-  csiConfig.manu_scale = true;
-  csiConfig.shift = true;
+  wifi_csi_config_t config = {};
+  config.lltf_en = true;
+  config.htltf_en = false;
+  config.stbc_htltf2_en = false;
+  config.ltf_merge_en = true;
+  config.channel_filter_en = true;
+  config.manu_scale = true;
+  config.shift = 1;
 
-  err = esp_wifi_set_csi_config(&csiConfig);
+  err = esp_wifi_set_csi_config(&config);
   if (err != ESP_OK) {
-    Serial.printf("esp_wifi_set_csi_config failed: %s\n", esp_err_to_name(err));
+    Serial.printf("CSI ERROR set config: %s\n", esp_err_to_name(err));
     return false;
   }
 
-  err = esp_wifi_set_csi_rx_cb(csiReceiveCallback, routerBssid);
+  err = esp_wifi_set_csi_rx_cb(csiReceiveCallback, nullptr);
   if (err != ESP_OK) {
-    Serial.printf("esp_wifi_set_csi_rx_cb failed: %s\n", esp_err_to_name(err));
+    Serial.printf("CSI ERROR register callback: %s\n", esp_err_to_name(err));
     return false;
   }
 
   err = esp_wifi_set_csi(true);
   if (err != ESP_OK) {
-    Serial.printf("esp_wifi_set_csi(true) failed: %s\n", esp_err_to_name(err));
+    Serial.printf("CSI ERROR enable capture: %s\n", esp_err_to_name(err));
     return false;
   }
 
-  csiCaptureEnabled = true;
   Serial.println("CSI receiver enabled.");
   return true;
 }
 
-// Start continuous pings to the router's gateway. The router's echo replies
-// create downlink Wi-Fi packets from the AP to the ESP32, which produce CSI.
-bool startRouterPing() {
-  const IPAddress gateway = WiFi.gatewayIP();
-  if (gateway == IPAddress(0, 0, 0, 0)) {
-    Serial.println("Invalid gateway IP; cannot start router ping.");
-    return false;
-  }
-
-  ip4_addr_t gatewayAddress;
-  IP4_ADDR(&gatewayAddress, gateway[0], gateway[1], gateway[2], gateway[3]);
-
-  esp_ping_config_t pingConfig = ESP_PING_DEFAULT_CONFIG();
-  pingConfig.target_addr.u_addr.ip4.addr = gatewayAddress.addr;
-  pingConfig.target_addr.type = ESP_IPADDR_TYPE_V4;
-  pingConfig.count = 0;  // 0 = continuous ping session
-  pingConfig.interval_ms = PING_INTERVAL_MS;
-  pingConfig.task_stack_size = 3072;
-  pingConfig.data_size = 1;
-
-  esp_ping_callbacks_t callbacks = {};
-
-  esp_err_t err = esp_ping_new_session(&pingConfig, &callbacks, &pingHandle);
-  if (err != ESP_OK) {
-    Serial.printf("esp_ping_new_session failed: %s\n", esp_err_to_name(err));
-    pingHandle = nullptr;
-    return false;
-  }
-
-  err = esp_ping_start(pingHandle);
-  if (err != ESP_OK) {
-    Serial.printf("esp_ping_start failed: %s\n", esp_err_to_name(err));
-    esp_ping_delete_session(pingHandle);
-    pingHandle = nullptr;
-    return false;
-  }
-
-  Serial.print("Continuous ping started toward router gateway: ");
-  Serial.println(gateway);
-  Serial.println("Waiting for CSI frames from the router...");
-  return true;
-}
-
-void stopRouterPing() {
+static void stopPing() {
   if (pingHandle != nullptr) {
     esp_ping_stop(pingHandle);
     esp_ping_delete_session(pingHandle);
@@ -245,201 +178,417 @@ void stopRouterPing() {
   }
 }
 
-// Enable/disable CSI capture without disconnecting from the access point.
-void setCsiCapture(bool enable) {
-  if (enable == csiCaptureEnabled) {
-    Serial.printf("CSI capture is already %s.\n", enable ? "RUNNING" : "STOPPED");
+static void stopLink() {
+  ready = false;
+  updateCaptureGate();
+  stopPing();
+}
+
+static bool startLink() {
+  wifi_ap_record_t ap = {};
+  esp_err_t err = esp_wifi_sta_get_ap_info(&ap);
+  if (err != ESP_OK) {
+    Serial.printf("CSI ERROR read AP: %s\n", esp_err_to_name(err));
+    return false;
+  }
+
+  const IPAddress gateway = WiFi.gatewayIP();
+  if (gateway == IPAddress(0, 0, 0, 0)) {
+    Serial.println("CSI ERROR no gateway address.");
+    return false;
+  }
+
+  ip4_addr_t gatewayAddress;
+  IP4_ADDR(&gatewayAddress, gateway[0], gateway[1], gateway[2], gateway[3]);
+
+  esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+  config.target_addr.u_addr.ip4.addr = gatewayAddress.addr;
+  config.target_addr.type = ESP_IPADDR_TYPE_V4;
+  config.count = ESP_PING_COUNT_INFINITE;
+  config.interval_ms = PING_INTERVAL_MS;
+  config.timeout_ms = 50;
+  config.data_size = 1;
+
+  esp_ping_callbacks_t callbacks = {};
+  err = esp_ping_new_session(&config, &callbacks, &pingHandle);
+  if (err != ESP_OK) {
+    pingHandle = nullptr;
+    Serial.printf("CSI ERROR create ping: %s\n", esp_err_to_name(err));
+    return false;
+  }
+
+  err = esp_ping_start(pingHandle);
+  if (err != ESP_OK) {
+    stopPing();
+    Serial.printf("CSI ERROR start ping: %s\n", esp_err_to_name(err));
+    return false;
+  }
+
+  portENTER_CRITICAL(&csiMux);
+  memcpy(sourceMac, ap.bssid, sizeof(sourceMac));
+  portEXIT_CRITICAL(&csiMux);
+
+  Serial.printf("Connected AP BSSID: %02x:%02x:%02x:%02x:%02x:%02x channel %u\n",
+                ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                ap.bssid[3], ap.bssid[4], ap.bssid[5], ap.primary);
+
+  ready = true;
+  updateCaptureGate();
+  return true;
+}
+
+static void printFrame(const CsiFrame &frame) {
+  static char line[128 + 5 * MAX_CSI_BYTES];
+
+  int written = snprintf(
+      line, sizeof(line),
+      "CSI,%lu,%lu,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,\"",
+      static_cast<unsigned long>(frame.sequence),
+      static_cast<unsigned long>(frame.timestampUs),
+      frame.rssi, frame.noiseFloor, frame.channel,
+      frame.sigMode, frame.rate, frame.mcs, frame.cwb, frame.stbc,
+      frame.sigLen, frame.length, frame.firstWordInvalid);
+
+  if (written < 0 || static_cast<size_t>(written) >= sizeof(line)) {
     return;
   }
 
-  if (enable) {
-    esp_err_t err = esp_wifi_set_csi(true);
-    if (err != ESP_OK) {
-      Serial.printf("Could not start CSI: %s\n", esp_err_to_name(err));
+  size_t used = static_cast<size_t>(written);
+
+  for (unsigned i = 0; i < frame.length; ++i) {
+    int n = snprintf(line + used, sizeof(line) - used, "%d%c",
+                     static_cast<int>(frame.iq[i]),
+                     (i + 1 == frame.length) ? '"' : ';');
+    if (n < 0 || static_cast<size_t>(n) >= sizeof(line) - used) {
       return;
     }
-    csiCaptureEnabled = true;
-    Serial.println("CSI capture STARTED.");
-  } else {
-    // Block new callback records first, then disable CSI at the Wi-Fi driver.
-    csiCaptureEnabled = false;
-    esp_err_t err = esp_wifi_set_csi(false);
+    used += static_cast<size_t>(n);
+  }
+
+  Serial.println(line);
+}
+
+static int hexDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static bool decodeHex(const char *hex, uint8_t *out, size_t capacity,
+                      size_t &decodedLength) {
+  const size_t chars = strlen(hex);
+  if ((chars & 1U) != 0 || chars / 2 > capacity) {
+    return false;
+  }
+
+  decodedLength = chars / 2;
+  for (size_t i = 0; i < decodedLength; ++i) {
+    const int high = hexDigit(hex[2 * i]);
+    const int low = hexDigit(hex[2 * i + 1]);
+    if (high < 0 || low < 0) {
+      return false;
+    }
+
+    out[i] = static_cast<uint8_t>((high << 4) | low);
+    if (out[i] == 0) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Used by configure_wifi.py: JOIN <SSID hex> <password hex>
+static void joinNetwork(char *arguments) {
+  char *passwordHex = strchr(arguments, ' ');
+  if (passwordHex == nullptr) {
+    Serial.println("WIFI ERROR invalid arguments");
+    return;
+  }
+
+  *passwordHex++ = '\0';
+
+  uint8_t ssid[32] = {};
+  uint8_t password[64] = {};
+  size_t ssidLength = 0;
+  size_t passwordLength = 0;
+
+  if (!decodeHex(arguments, ssid, sizeof(ssid), ssidLength) ||
+      !decodeHex(passwordHex, password, sizeof(password), passwordLength) ||
+      ssidLength == 0) {
+    Serial.println("WIFI ERROR invalid credentials format");
+    return;
+  }
+
+  char ssidText[33] = {};
+  char passwordText[65] = {};
+  memcpy(ssidText, ssid, ssidLength);
+  memcpy(passwordText, password, passwordLength);
+
+  stopLink();
+  configured = true;
+
+  WiFi.persistent(true);
+  WiFi.disconnect(false, false);
+  delay(100);
+
+  WiFi.begin(ssidText, passwordText);
+  Serial.println("WIFI SAVED");
+}
+
+static void printScanSsid(const uint8_t *ssid) {
+  bool any = false;
+
+  for (size_t i = 0; i < 32 && ssid[i] != 0; ++i) {
+    const unsigned c = ssid[i];
+    if (c >= 32 && c <= 126 && c != '\\') {
+      Serial.write(static_cast<uint8_t>(c));
+    } else {
+      Serial.printf("\\x%02x", c);
+    }
+    any = true;
+  }
+
+  if (!any) {
+    Serial.print("<hidden>");
+  }
+}
+
+static void scanNetworks() {
+  const bool wasPaused = paused;
+  paused = true;
+  updateCaptureGate();
+
+  Serial.println("SCAN BEGIN");
+
+  wifi_scan_config_t config = {};
+  config.scan_type = WIFI_SCAN_TYPE_PASSIVE;
+  config.show_hidden = true;
+
+  esp_err_t err = esp_wifi_scan_start(&config, true);
+  uint16_t count = 0;
+
+  if (err == ESP_OK) {
+    err = esp_wifi_scan_get_ap_num(&count);
+
+    for (uint16_t i = 0; err == ESP_OK && i < count; ++i) {
+      wifi_ap_record_t ap = {};
+      err = esp_wifi_scan_get_ap_record(&ap);
+      if (err != ESP_OK) break;
+
+      const int isSource =
+          ready && memcmp(ap.bssid, sourceMac, sizeof(sourceMac)) == 0;
+
+      Serial.printf("AP %02x:%02x:%02x:%02x:%02x:%02x channel=%u rssi=%d source=%d ssid=",
+                    ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                    ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                    ap.primary, ap.rssi, isSource);
+      printScanSsid(ap.ssid);
+      Serial.println();
+    }
+
     if (err != ESP_OK) {
-      Serial.printf("Warning: esp_wifi_set_csi(false): %s\n", esp_err_to_name(err));
+      esp_wifi_clear_ap_list();
     }
+  }
 
-    // Discard records captured before STOP so they are not printed after START.
-    if (csiQueue != nullptr) {
-      xQueueReset(csiQueue);
-    }
-    Serial.println("CSI capture STOPPED. Wi-Fi connection and router ping remain active.");
+  Serial.printf("SCAN END %s count=%u\n", esp_err_to_name(err), count);
+
+  paused = wasPaused;
+  updateCaptureGate();
+}
+
+static void printStatus() {
+  uint32_t frames;
+  uint32_t dropped;
+  uint32_t invalid;
+
+  portENTER_CRITICAL(&csiMux);
+  frames = sequenceNumber;
+  dropped = droppedFrames;
+  invalid = invalidLengthFrames;
+  portEXIT_CRITICAL(&csiMux);
+
+  const char *wifiState =
+      ready ? "ready" : (configured ? "connecting" : "unconfigured");
+  const char *captureState =
+      paused ? "stopped" : (ready ? "running" : "waiting");
+
+  Serial.printf("IDF-CSI STATUS wifi=%s capture=%s frames=%lu dropped=%lu invalid_length=%lu\n",
+                wifiState, captureState,
+                static_cast<unsigned long>(frames),
+                static_cast<unsigned long>(dropped),
+                static_cast<unsigned long>(invalid));
+}
+
+static void openConfigPortal() {
+  stopLink();
+
+  Serial.println("Opening Wi-Fi configuration portal.");
+  const bool connected =
+      wifiManager.startConfigPortal(SETUP_AP_SSID, SETUP_AP_PASSWORD);
+
+  if (connected) {
+    configured = true;
+    Serial.println("Wi-Fi connected through the configuration portal.");
+  } else {
+    Serial.println("Configuration portal ended without connecting.");
   }
 }
 
-void printStatus() {
-  Serial.println("----- STATUS -----");
-  Serial.printf("Wi-Fi: %s\n", WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("IP: ");
-    Serial.println(WiFi.localIP());
-    Serial.print("Gateway: ");
-    Serial.println(WiFi.gatewayIP());
-    Serial.print("AP BSSID: ");
-    printMacAddress(routerBssid);
-    Serial.println();
+static void handleCommand(char *line) {
+  if (strcasecmp(line, "STATUS") == 0) {
+    printStatus();
+  } else if (strcasecmp(line, "STOP") == 0) {
+    paused = true;
+    updateCaptureGate();
+    Serial.println("CSI capture STOPPED.");
+  } else if (strcasecmp(line, "START") == 0) {
+    paused = false;
+    updateCaptureGate();
+    Serial.println("CSI capture STARTED.");
+  } else if (strcasecmp(line, "SCAN") == 0) {
+    scanNetworks();
+  } else if (strcasecmp(line, "PORTAL") == 0) {
+    openConfigPortal();
+  } else if (strncmp(line, "JOIN ", 5) == 0) {
+    joinNetwork(line + 5);
+  } else if (*line != '\0') {
+    Serial.println("Unknown command. Use START, STOP, STATUS, SCAN or PORTAL.");
   }
-  Serial.printf("CSI session: %s\n", csiSessionActive ? "READY" : "NOT READY");
-  Serial.printf("CSI capture: %s\n", csiCaptureEnabled ? "RUNNING" : "STOPPED");
-  Serial.printf("Dropped frames: %lu\n", (unsigned long)droppedFrames);
-  Serial.printf("Oversized frames: %lu\n", (unsigned long)oversizedFrames);
-  Serial.println("------------------");
 }
 
-// Read newline-terminated commands without blocking the CSI processing loop.
-void handleSerialCommands() {
-  static char command[24];
-  static size_t commandLength = 0;
+static void readCommands() {
+  static char line[COMMAND_CAPACITY];
+  static size_t used = 0;
+  static bool overflow = false;
 
   while (Serial.available() > 0) {
-    const char ch = (char)Serial.read();
-    if (ch == '\r') continue;
+    const char c = static_cast<char>(Serial.read());
+    if (c == '\r') continue;
 
-    if (ch == '\n') {
-      command[commandLength] = '\0';
-      for (size_t i = 0; i < commandLength; ++i) {
-        if (command[i] >= 'a' && command[i] <= 'z') command[i] -= ('a' - 'A');
+    if (c == '\n') {
+      line[used] = '\0';
+      if (!overflow) {
+        handleCommand(line);
+      } else {
+        Serial.println("Command too long.");
       }
 
-      if (strcmp(command, "STOP") == 0) {
-        setCsiCapture(false);
-      } else if (strcmp(command, "START") == 0) {
-        if (WiFi.status() == WL_CONNECTED && csiSessionActive) {
-          setCsiCapture(true);
-        } else {
-          Serial.println("Cannot START: Wi-Fi/CSI session is not ready yet.");
-        }
-      } else if (strcmp(command, "STATUS") == 0) {
-        printStatus();
-      } else if (commandLength > 0) {
-        Serial.println("Unknown command. Use START, STOP, or STATUS.");
-      }
-      commandLength = 0;
-    } else if (commandLength < sizeof(command) - 1) {
-      command[commandLength++] = ch;
+      memset(line, 0, sizeof(line));
+      used = 0;
+      overflow = false;
+    } else if (used < sizeof(line) - 1) {
+      line[used++] = c;
     } else {
-      commandLength = 0;
-      Serial.println("Command too long. Use START, STOP, or STATUS.");
+      overflow = true;
     }
   }
-}
-
-// Print one captured CSI record as CSV to Serial Monitor / Serial Plotter log.
-// Data bytes are kept as signed decimal values, separated by semicolons.
-void printCsiFrame(const CsiFrame &frame) {
-  Serial.printf(
-      "CSI,%lu,%lu,%d,%d,%u,%u,%u,\"",
-      static_cast<unsigned long>(frame.sequence),
-      static_cast<unsigned long>(frame.rxTimestampUs),
-      static_cast<int>(frame.rssi),
-      static_cast<int>(frame.noiseFloor),
-      static_cast<unsigned int>(frame.channel),
-      static_cast<unsigned int>(frame.length),
-      static_cast<unsigned int>(frame.firstWordInvalid)
-  );
-
-  for (uint16_t i = 0; i < frame.length; ++i) {
-    if (i > 0) Serial.print(';');
-    Serial.print(static_cast<int>(frame.bytes[i]));
-  }
-
-  Serial.println("\"");
 }
 
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(921600);
   delay(500);
 
   Serial.println();
-  Serial.println("ESP32 Router-based CSI Receiver starting...");
-#ifdef WIFI_CSI_ENABLED
-  Serial.printf("Wi-Fi CSI compile-time support: %d\n", WIFI_CSI_ENABLED);
-#else
-  Serial.println("Wi-Fi CSI compile-time support macro is not exposed by this core.");
-#endif
+  Serial.println("ESP32 Router-based CSI receiver (Arduino).");
+  Serial.println("Commands: STATUS, START, STOP, SCAN, PORTAL, JOIN");
 
-  csiQueue = xQueueCreate(CSI_QUEUE_LENGTH, sizeof(CsiFrame));
-  if (csiQueue == nullptr) {
-    Serial.println("Failed to create CSI queue. Restarting...");
-    delay(1000);
-    ESP.restart();
+  frameQueue = xQueueCreate(CSI_QUEUE_LENGTH, sizeof(CsiFrame));
+  if (frameQueue == nullptr) {
+    Serial.println("ERROR: could not create CSI queue.");
+    while (true) delay(1000);
   }
 
-  if (!connectWiFi()) {
-    Serial.println("Initial Wi-Fi setup did not complete. Restarting...");
-    delay(1000);
-    ESP.restart();
+  WiFi.persistent(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+
+  wifiManager.setAPCallback(configModeCallback);
+  wifiManager.setConnectTimeout(20);
+  wifiManager.setConfigPortalTimeout(180);
+
+  // Connect using saved credentials, or open the captive portal for setup.
+  const bool connected =
+      wifiManager.autoConnect(SETUP_AP_SSID, SETUP_AP_PASSWORD);
+
+  configured = connected;
+  if (!connected) {
+    Serial.println("Wi-Fi setup timed out or failed. Send PORTAL to try again.");
   }
 
-  Serial.println("CSV format:");
-  Serial.println("CSI,sequence,rx_timestamp_us,rssi,noise_floor,channel,len,first_word_invalid,\"csi_bytes\"");
-  Serial.println("Serial commands: START | STOP | STATUS (send with newline)");
+  csiInitialized = initializeCsi();
+
+  wifi_config_t saved = {};
+  if (esp_wifi_get_config(WIFI_IF_STA, &saved) == ESP_OK &&
+      saved.sta.ssid[0] != 0) {
+    configured = true;
+  }
+
+  Serial.println("CSI CSV fields: CSI,seq,us,rssi,noise,channel,sig_mode,rate,mcs,cwb,stbc,sig_len,len,first_word_invalid,\"iq\"");
 }
 
 void loop() {
-  handleSerialCommands();
-  const unsigned long now = millis();
+  readCommands();
 
-  // Recover Wi-Fi using the credentials previously saved by WiFiManager.
-  if (WiFi.status() != WL_CONNECTED) {
-    if (csiSessionActive) {
-      csiCaptureEnabled = false;
-      esp_wifi_set_csi(false);
-      if (csiQueue != nullptr) xQueueReset(csiQueue);
-      stopRouterPing();
-      csiSessionActive = false;
-      Serial.println("Wi-Fi lost. CSI/ping session paused.");
-    }
+  const uint32_t now = millis();
+  const bool connected = WiFi.status() == WL_CONNECTED;
 
-    if (now - lastWiFiAttempt >= WIFI_RETRY_INTERVAL_MS) {
-      lastWiFiAttempt = now;
-      Serial.println("Wi-Fi disconnected; attempting reconnection...");
-      WiFi.reconnect();
-    }
-    return;
+  if (!connected && ready) {
+    stopLink();
+    Serial.println("Wi-Fi lost. CSI/ping session paused.");
+    lastRetryMs = now;
   }
 
-  // Start/restart CSI and ping after the Wi-Fi connection is available.
-  if (!csiSessionActive) {
-    if (initializeCSI()) {
-      if (startRouterPing()) {
-        csiSessionActive = true;
-      } else {
-        csiCaptureEnabled = false;
-        esp_wifi_set_csi(false);
-        delay(1000);
-      }
-    } else {
-      delay(1000);
+  if (connected && !ready && csiInitialized &&
+      now - lastRetryMs >= RETRY_INTERVAL_MS) {
+    lastRetryMs = now;
+    if (!startLink()) {
+      stopLink();
     }
   }
 
-  // Do all printing outside the Wi-Fi CSI callback.
+  if (!connected && configured &&
+      now - lastRetryMs >= RETRY_INTERVAL_MS) {
+    lastRetryMs = now;
+    esp_wifi_connect();
+  }
+
   CsiFrame frame;
-  while (csiCaptureEnabled && csiQueue != nullptr && xQueueReceive(csiQueue, &frame, 0) == pdTRUE) {
-    printCsiFrame(frame);
+  while (xQueueReceive(frameQueue, &frame, 0) == pdTRUE) {
+    bool current;
+    portENTER_CRITICAL(&csiMux);
+    current = ready && !paused && frame.generation == generation;
+    portEXIT_CRITICAL(&csiMux);
+
+    if (current) {
+      printFrame(frame);
+    }
   }
 
   static uint32_t lastReportedDrops = 0;
-  if (droppedFrames != lastReportedDrops) {
+  static uint32_t lastReportedInvalid = 0;
+
+  uint32_t dropsNow;
+  uint32_t invalidNow;
+
+  portENTER_CRITICAL(&csiMux);
+  dropsNow = droppedFrames;
+  invalidNow = invalidLengthFrames;
+  portEXIT_CRITICAL(&csiMux);
+
+  if (dropsNow != lastReportedDrops) {
     Serial.printf("Warning: CSI queue dropped %lu frame(s).\n",
-                  static_cast<unsigned long>(droppedFrames - lastReportedDrops));
-    lastReportedDrops = droppedFrames;
+                  static_cast<unsigned long>(dropsNow - lastReportedDrops));
+    lastReportedDrops = dropsNow;
   }
 
-  static uint32_t lastReportedOversized = 0;
-  if (oversizedFrames != lastReportedOversized) {
-    Serial.printf("Warning: ignored %lu oversized CSI frame(s).\n",
-                  static_cast<unsigned long>(oversizedFrames - lastReportedOversized));
-    lastReportedOversized = oversizedFrames;
+  if (invalidNow != lastReportedInvalid) {
+    Serial.printf("Warning: ignored %lu invalid-length CSI frame(s).\n",
+                  static_cast<unsigned long>(invalidNow - lastReportedInvalid));
+    lastReportedInvalid = invalidNow;
   }
+
+  delay(1);
 }
